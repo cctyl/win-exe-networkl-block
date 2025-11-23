@@ -65,11 +65,15 @@ fn setup_custom_fonts(ctx: &egui::Context) {
     // Install my own font (maybe supporting non-latin characters).
     // .ttf and .otf files supported.
     // Windows usually has "msyh.ttc" (Microsoft YaHei) or "simhei.ttf".
-    // Let's try to load "msyh.ttc" from the system fonts folder.
+    // Try "simhei.ttf" first as it is smaller and uses less memory.
     
-    let font_path = "C:\\Windows\\Fonts\\msyh.ttc";
+    let font_path_simhei = "C:\\Windows\\Fonts\\simhei.ttf";
+    let font_path_msyh = "C:\\Windows\\Fonts\\msyh.ttc";
     
-    if let Ok(font_data) = std::fs::read(font_path) {
+    let font_data_result = std::fs::read(font_path_simhei)
+        .or_else(|_| std::fs::read(font_path_msyh));
+    
+    if let Ok(font_data) = font_data_result {
         fonts.font_data.insert(
             "my_font".to_owned(),
             egui::FontData::from_owned(font_data).tweak(
@@ -96,18 +100,7 @@ fn setup_custom_fonts(ctx: &egui::Context) {
 
         ctx.set_fonts(fonts);
     } else {
-        eprintln!("Failed to load font: {}", font_path);
-        // Fallback to simhei if msyh fails
-        let font_path_fallback = "C:\\Windows\\Fonts\\simhei.ttf";
-        if let Ok(font_data) = std::fs::read(font_path_fallback) {
-             fonts.font_data.insert(
-                "my_font".to_owned(),
-                egui::FontData::from_owned(font_data),
-            );
-            fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "my_font".to_owned());
-            fonts.families.entry(egui::FontFamily::Monospace).or_default().push("my_font".to_owned());
-            ctx.set_fonts(fonts);
-        }
+        eprintln!("Failed to load any Chinese font (simhei.ttf or msyh.ttc)");
     }
 }
 
