@@ -1,10 +1,14 @@
 use anyhow::{Context, Result};
-use std::path::Path;
-use std::process::Command;
-use std::os::windows::process::CommandExt;
+use windows::{
+    core::*,
+    Win32::Foundation::{S_OK, VARIANT_BOOL},
+    Win32::NetworkManagement::WindowsFirewall::*,
+    Win32::System::Com::*,
+    Win32::System::Ole::*,
+    Win32::System::Variant::*,
+};
 use serde::{Deserialize, Serialize};
-
-const CREATE_NO_WINDOW: u32 = 0x08000000;
+use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockedApp {
@@ -12,156 +16,132 @@ pub struct BlockedApp {
     pub program_path: String,
 }
 
+struct ComGuard;
+
+impl ComGuard {
+    fn new() -> Result<Self> {
+        unsafe {
+            // Initialize COM. Ignore error if already initialized.
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            Ok(Self)
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+}
+
+fn get_policy() -> Result<INetFwPolicy2> {
+    unsafe {
+        CoCreateInstance(&NetFwPolicy2, None, CLSCTX_ALL)
+            .map_err(|e| anyhow::anyhow!("Failed to create firewall policy: {}", e))
+    }
+}
+
 pub fn block_executable(path: &Path) -> Result<()> {
-    let path_str = path.to_string_lossy();
-    // let filename = path.file_name().unwrap_or_default().to_string_lossy();
-    // Create a unique rule name to avoid conflicts and easily identify our rules
-    // Using a hash or just path is fine, but let's stick to a prefix.
-    // PowerShell script used "Block Outbound: $ExePath".
-    // Let's use "RustWall: $ExePath" to be distinct but readable.
-    let rule_name = format!("RustWall: {}", path_str);
-
-    // We need to block both Inbound and Outbound? 
-    // Requirement says "阻止出站入站" (Block outbound and inbound).
-    
-    // Outbound
-    run_powershell(&format!(
-        "New-NetFirewallRule -DisplayName '{}' -Direction Outbound -Program '{}' -Action Block -Enabled True -Profile Any -Description 'Blocked by RustWall'",
-        rule_name, path_str
-    ))?;
-
-    // Inbound
-    // Note: Windows Firewall usually allows inbound by default only if there's a rule, 
-    // but blocking explicitly is safer if "Allow" rules exist.
-    // However, usually "Block" takes precedence.
-    // Let's use the same name? No, rule names must be unique? 
-    // Actually DisplayName can be same, but Name (ID) is unique. 
-    // New-NetFirewallRule auto-generates Name if not specified.
-    // But for management, it's easier if we have distinct names or just filter by DisplayName.
-    // Let's append " (Inbound)" for the inbound rule to be safe and clear.
-    
+    let _com = ComGuard::new()?;
+    let path_str = path.to_string_lossy().to_string();
+    let rule_name_out = format!("RustWall: {}", path_str);
     let rule_name_in = format!("RustWall: {} (Inbound)", path_str);
-    run_powershell(&format!(
-        "New-NetFirewallRule -DisplayName '{}' -Direction Inbound -Program '{}' -Action Block -Enabled True -Profile Any -Description 'Blocked by RustWall'",
-        rule_name_in, path_str
-    ))?;
 
+    unsafe {
+        let policy = get_policy()?;
+        let rules = policy.Rules()?;
+
+        // Helper to create and add rule
+        let add_rule = |name: &str, direction: NET_FW_RULE_DIRECTION| -> Result<()> {
+            // Remove existing rule first to avoid duplicates or errors
+            let _ = rules.Remove(&BSTR::from(name));
+
+            let rule: INetFwRule = CoCreateInstance(&NetFwRule, None, CLSCTX_ALL)?;
+            rule.SetName(&BSTR::from(name))?;
+            rule.SetApplicationName(&BSTR::from(&path_str))?;
+            rule.SetAction(NET_FW_ACTION_BLOCK)?;
+            rule.SetDirection(direction)?;
+            rule.SetEnabled(VARIANT_BOOL::from(true))?;
+            
+            rules.Add(&rule)?;
+            Ok(())
+        };
+
+        add_rule(&rule_name_out, NET_FW_RULE_DIR_OUT)?;
+        add_rule(&rule_name_in, NET_FW_RULE_DIR_IN)?;
+    }
+    
     Ok(())
 }
 
 pub fn unblock_executable(rule_name: &str) -> Result<()> {
-    // Just delete the specified rule, don't auto-delete the paired rule
-    // This prevents issues when batch deleting both inbound and outbound rules
-    
-    // Escape single quotes in the rule name for PowerShell
-    let escaped_name = rule_name.replace("'", "''");
-    
-    // Delete the specified rule
-    if delete_rule(&escaped_name)? {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("未找到匹配的防火墙规则"))
+    let _com = ComGuard::new()?;
+    unsafe {
+        let policy = get_policy()?;
+        let rules = policy.Rules()?;
+        rules.Remove(&BSTR::from(rule_name))
+            .map_err(|e| anyhow::anyhow!("Failed to remove rule: {}", e))?;
     }
+    Ok(())
 }
 
-fn delete_rule(rule_name: &str) -> Result<bool> {
-    // First check if the rule exists
-    let check_cmd = format!(
-        "if (Get-NetFirewallRule -DisplayName '{}' -ErrorAction SilentlyContinue) {{ Write-Output 'EXISTS' }}",
-        rule_name
-    );
-    
-    let check_output = run_powershell_output(&check_cmd)?;
-    
-    if !check_output.trim().contains("EXISTS") {
-        // Rule doesn't exist, return false but don't error
-        return Ok(false);
-    }
-    
-    // Rule exists, try to delete it
-    let delete_cmd = format!(
-        "Remove-NetFirewallRule -DisplayName '{}'",
-        rule_name
-    );
-    
-    run_powershell(&delete_cmd)?;
-    Ok(true)
-}
-
-pub fn list_blocked_apps() -> Result<Vec<BlockedApp>> {
-    // Get rules starting with "RustWall:"
-    // We output as JSON for easy parsing
-    let ps_script = "Get-NetFirewallRule -DisplayName 'RustWall:*' | Select-Object DisplayName, @{Name='Program';Expression={(Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $_).Program}} | ConvertTo-Json";
-    
-    let output = run_powershell_output(ps_script)?;
-    
-    // If empty, PowerShell might return nothing or "[]" or null.
-    if output.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Parse JSON. 
-    // Since we didn't add `serde` and `serde_json` to Cargo.toml yet, 
-    // I should probably add them or do manual parsing.
-    // Wait, I forgot serde. 
-    // Manual parsing for simple JSON is painful. 
-    // Let's add serde to Cargo.toml in the next step or use string manipulation if simple.
-    // Actually, let's just use string manipulation for now to avoid recompiling dependencies if possible,
-    // but `serde` is standard. 
-    // Let's stick to string parsing for now to be lightweight as requested ("怎么简单怎么来").
-    // Or better, just use a simpler format from PowerShell.
-    
-    // Force UTF-8 output to avoid encoding issues
-    let ps_script_simple = "
-        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-        Get-NetFirewallRule -DisplayName 'RustWall*' | ForEach-Object { $_.DisplayName + '|' + (Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $_).Program }
-    ";
-    let output = run_powershell_output(ps_script_simple)?;
-    
+pub fn sync_from_firewall() -> Result<Vec<BlockedApp>> {
+    let _com = ComGuard::new()?;
     let mut apps = Vec::new();
-    for line in output.lines() {
-        if let Some((name, path)) = line.split_once('|') {
-            apps.push(BlockedApp {
-                rule_name: name.trim().to_string(),
-                program_path: path.trim().to_string(),
-            });
+    
+    unsafe {
+        let policy = get_policy()?;
+        let rules = policy.Rules()?;
+        
+        let new_enum = rules._NewEnum()?;
+        let enum_variant: IEnumVARIANT = new_enum.cast()?;
+        
+        let mut fetched = 0;
+        let mut buffer: [VARIANT; 10] = Default::default();
+        
+        loop {
+            // Next(rgvar, pceltfetched) - windows crate infers count from slice
+            let hr = enum_variant.Next(&mut buffer, &mut fetched);
+            
+            if hr.is_err() || fetched == 0 {
+                break;
+            }
+            
+            for i in 0..fetched as usize {
+                let variant = &buffer[i];
+                let variant_val = &variant.Anonymous.Anonymous;
+                
+                if variant_val.vt == VT_DISPATCH {
+                     let dispatch_opt = &variant_val.Anonymous.pdispVal;
+                     // pdispVal is ManuallyDrop<Option<IDispatch>>
+                     if let Some(dispatch) = dispatch_opt.as_ref() {
+                         if let Ok(rule) = dispatch.cast::<INetFwRule>() {
+                             if let Ok(name) = rule.Name() {
+                                 let name_str = name.to_string();
+                                 if name_str.starts_with("RustWall") {
+                                     let app_path = rule.ApplicationName().map(|s| s.to_string()).unwrap_or_default();
+                                     apps.push(BlockedApp {
+                                         rule_name: name_str,
+                                         program_path: app_path,
+                                     });
+                                 }
+                             }
+                         }
+                     }
+                }
+                // Clear the variant to release the reference
+                let _ = VariantClear(&mut buffer[i] as *mut _);
+            }
+            
+            if hr != S_OK {
+                break;
+            }
         }
     }
     
     Ok(apps)
 }
 
-pub fn sync_from_firewall() -> Result<Vec<BlockedApp>> {
-    // This function reads the actual firewall rules
-    // It's the same as list_blocked_apps but explicitly named for clarity
-    list_blocked_apps()
-}
 
-fn run_powershell(cmd: &str) -> Result<()> {
-    let status = Command::new("powershell")
-        .args(["-NoProfile", "-Command", cmd])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .context("Failed to execute PowerShell command")?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("PowerShell command failed"))
-    }
-}
-
-fn run_powershell_output(cmd: &str) -> Result<String> {
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-Command", cmd])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .context("Failed to execute PowerShell command")?;
-
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(anyhow::anyhow!("PowerShell command failed: {}", stderr))
-    }
-}
